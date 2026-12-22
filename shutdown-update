@@ -1,0 +1,228 @@
+#!/usr/bin/env bash
+# shutdown-update — update the system in a mate-terminal window, then power off.
+#
+# why mate-terminal and not a systemd shutdown unit: by the time a shutdown
+# unit could run, the user session and any terminal are already gone, and an
+# upgrade that stalls there leaves the machine stuck on the way down. Doing the
+# update as a visible step *before* the poweroff keeps the user in the loop —
+# they can see the download, see a broken mirror, and Ctrl+C out of it.
+#
+# why a log file: the window disappears on poweroff. When the next boot has a
+# problem, the log from the last update is the only evidence of what changed.
+set -euo pipefail
+
+prog=$(basename "$0")
+# why resolve self: the re-exec inside mate-terminal runs from the same cwd,
+# so a bare or relative $0 would break when invoked as `./shutdown-update` from
+# a different directory or via PATH lookup.
+self=$(readlink -f "$0")
+in_terminal=0
+dry_run=0
+do_shutdown=1
+countdown=10
+spawned=0
+
+usage() {
+    cat <<'EOF'
+Usage: shutdown-update [options]
+
+Updates the system (pacman/yay, flatpak, snap if installed) in a
+mate-terminal window, then powers off.
+
+Options:
+  --in-terminal     internal: already inside the terminal, do not re-launch
+  --dry-run         print what would run; do not touch packages or power off
+  --no-shutdown     run the update and stop before powering off
+  --countdown N     seconds before poweroff (default 10)
+  -h, --help        this help
+EOF
+}
+
+while (($#)); do
+    case "$1" in
+        --in-terminal) in_terminal=1 ;;
+        --dry-run)     dry_run=1; do_shutdown=0 ;;
+        --no-shutdown) do_shutdown=0 ;;
+        --countdown)
+            # why validate: an empty or non-numeric value would make `sleep` or
+            # the countdown loop misbehave right before a poweroff.
+            [[ ${2:-} =~ ^[0-9]+$ ]] || { echo "$prog: --countdown needs a number" >&2; exit 2; }
+            countdown=$2
+            shift
+            ;;
+        -h|--help) usage; exit 0 ;;
+        *) echo "$prog: unknown option: $1" >&2; usage >&2; exit 2 ;;
+    esac
+    shift
+done
+
+# why: a menu/desktop click has no tty, so the only way the user sees the
+# update is a terminal window. If we are already on a tty (run from a shell),
+# don't open a second window on top of it.
+if ((in_terminal == 0)) && { [[ ! -t 1 ]] || [[ ! -t 2 ]]; }; then
+    if ! command -v mate-terminal >/dev/null 2>&1; then
+        echo "$prog: mate-terminal is not installed and there is no terminal to run in" >&2
+        exit 1
+    fi
+    args=(--in-terminal)
+    ((dry_run)) && args+=(--dry-run)
+    ((do_shutdown == 0)) && args+=(--no-shutdown)
+    args+=(--countdown "$countdown")
+    # why exec: the caller (launcher/menu) should not wait on us; mate-terminal
+    # owns the window from here and the child script runs inside it.
+    exec mate-terminal \
+        --title="System Update — Shutting down" \
+        --geometry=110x34 \
+        -- "$self" "${args[@]}"
+fi
+((in_terminal)) && spawned=1
+
+state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/shutdown-update"
+mkdir -p "$state_dir"
+log="$state_dir/update-$(date +%Y%m%d-%H%M%S).log"
+
+# why askpass: same mechanism as the shell's update() function. The password
+# stays out of argv and out of /proc/<pid>/environ, and yay's internal sudo
+# calls (--sudoflags '-A') can answer themselves without a prompt.
+if [[ -z "${SUDO_ASKPASS:-}" ]]; then
+    for f in "$HOME/.local/bin/sudo-askpass.sh" "$HOME/bin/sudo-askpass.sh"; do
+        if [[ -x $f ]]; then
+            export SUDO_ASKPASS=$f
+            break
+        fi
+    done
+fi
+sudo_cmd=(sudo)
+[[ -n "${SUDO_ASKPASS:-}" ]] && sudo_cmd=(sudo -A)
+
+say() {
+    # why tee here too: the header/tail of the log matters for reading the run
+    # later, not just the package manager's own output.
+    printf '%s\n' "$*" | tee -a "$log"
+}
+
+say "===== shutdown-update: $(date '+%Y-%m-%d %H:%M:%S') ====="
+say "log: $log"
+if ((dry_run)); then
+    say "mode: DRY RUN — no packages will be changed and nothing will power off"
+fi
+
+rc=0
+fail_note=""
+
+# why: abort before the update on a bad sudo password. Better to find out at
+# the credential check than after a five-minute download.
+if ((dry_run == 0)); then
+    say ">> checking sudo..."
+    if [[ -n "${SUDO_ASKPASS:-}" ]] && ( "${sudo_cmd[@]}" -v ) >>"$log" 2>&1; then
+        :
+    # why the subshell around sudo: the redirect is opened by this user, not
+    # root (the log is in our state dir anyway), and shellcheck's SC2024 stays quiet.
+    elif ( sudo -v ) >>"$log" 2>&1; then
+        # askpass was missing or had no usable password in ~/.config/pass; the
+        # terminal prompt is the fallback (it has a pty when spawned by mate-terminal).
+        sudo_cmd=(sudo)
+    else
+        say "!! sudo authentication failed — not updating."
+        rc=1
+        # jump straight to the summary the user actually needs
+        fail_note="update skipped: no sudo authentication"
+    fi
+fi
+
+if ((dry_run == 0)) && [[ -z $fail_note ]]; then
+    say ">> updating packages..."
+    # why the if/elif on the pipeline: keep the first failure's exit code but
+    # do not let `set -e` kill the script — poweroff must still happen even if
+    # the update fails, otherwise the machine silently stays on.
+    if command -v yay >/dev/null 2>&1; then
+        # why yay as user + --sudoflags '-A': running yay itself under sudo makes
+        # makepkg refuse to build as root. Only its install step needs root.
+        yay --sudoflags '-A' --noconfirm --overwrite '*' -Syyu 2>&1 \
+            | tee -a "$log" || rc=$?
+    elif command -v pacman >/dev/null 2>&1; then
+        "${sudo_cmd[@]}" pacman --noconfirm --overwrite '*' -Syyu 2>&1 \
+            | tee -a "$log" || rc=$?
+    else
+        say "!! neither yay nor pacman found — nothing to update with"
+        rc=1
+    fi
+
+    # why the explicit if/! pipelines: `pipeline || { ... $? ... }` would read
+    # the status of the `(( ))` test, not the pipeline. We only want to mark
+    # failure here; the pacman/yay exit code stays the primary one.
+    if command -v flatpak >/dev/null 2>&1; then
+        say ">> updating flatpaks..."
+        if ! flatpak update -y 2>&1 | tee -a "$log"; then
+            if ((rc == 0)); then rc=1; fi
+        fi
+    fi
+    if command -v snap >/dev/null 2>&1; then
+        say ">> refreshing snaps..."
+        if ! "${sudo_cmd[@]}" snap refresh 2>&1 | tee -a "$log"; then
+            if ((rc == 0)); then rc=1; fi
+        fi
+    fi
+elif ((dry_run == 1)); then
+    if command -v yay >/dev/null 2>&1; then
+        say "[dry-run] yay --sudoflags '-A' --noconfirm --overwrite '*' -Syyu"
+    elif command -v pacman >/dev/null 2>&1; then
+        say "[dry-run] ${sudo_cmd[*]} pacman --noconfirm --overwrite '*' -Syyu"
+    else
+        say "[dry-run] no yay or pacman found would be a failure"
+    fi
+    command -v flatpak >/dev/null 2>&1 && say "[dry-run] flatpak update -y"
+    command -v snap >/dev/null 2>&1 && say "[dry-run] ${sudo_cmd[*]} snap refresh"
+fi
+
+# why a base-10 force: bash's `(( ... ))` treats 08/09 as octal, and a date
+# could hand us a leading-zero exit code from some tool.
+rc=$((10#$rc))
+# why grab the tail before writing the summary: the summary is itself teed
+# into the log, so tailing afterwards would just echo the summary back.
+tail_out=$(tail -n 20 "$log")
+say ""
+if ((rc == 0)); then
+    say "===== update finished: OK ====="
+else
+    say "===== update finished: FAILED (exit $rc) ====="
+    [[ -n $fail_note ]] && say "note: $fail_note"
+    say "last lines of log:"
+    printf '%s\n' "$tail_out"
+fi
+say "log saved at: $log"
+
+# why: hold the window open when it was spawned by us and we are not powering
+# off, otherwise it closes before the user can read the result.
+hold() {
+    if ((spawned)) && [[ -t 0 ]]; then
+        echo
+        read -r -p "Press Enter to close..." _ || true
+    fi
+}
+
+if ((do_shutdown == 0)); then
+    say "not powering off (--no-shutdown / --dry-run)."
+    hold
+    exit "$rc"
+fi
+
+echo
+echo "Powering off in ${countdown}s — press Ctrl+C to cancel."
+# why 1s steps: `sleep "$countdown"` gives no feedback and Ctrl+C feels dead.
+# The trap turns the interrupt into a clear cancel rather than a stack trace.
+trap 'echo; echo "Shutdown cancelled — staying on."; hold; exit 130' INT
+for ((i = countdown; i > 0; i--)); do
+    printf '\r  powering off in %2ds ' "$i"
+    sleep 1
+done
+printf '\r  powering off now      \n'
+
+# why systemctl first: on a local session polkit lets the logged-in user power
+# off without sudo at all. sudo paths are only a fallback for sessions where
+# polkit refuses (ssh, odd desktops).
+if command -v systemctl >/dev/null 2>&1 && systemctl poweroff; then
+    exit 0
+fi
+"${sudo_cmd[@]}" systemctl poweroff && exit 0
+"${sudo_cmd[@]}" shutdown -h now
