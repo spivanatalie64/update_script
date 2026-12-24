@@ -20,6 +20,7 @@ in_terminal=0
 dry_run=0
 do_shutdown=1
 countdown=10
+max_countdown=86400
 spawned=0
 
 usage() {
@@ -46,8 +47,26 @@ while (($#)); do
         --countdown)
             # why validate: an empty or non-numeric value would make `sleep` or
             # the countdown loop misbehave right before a poweroff.
-            [[ ${2:-} =~ ^[0-9]+$ ]] || { echo "$prog: --countdown needs a number" >&2; exit 2; }
-            countdown=$2
+            raw=${2:-}
+            [[ $raw =~ ^[0-9]+$ ]] || {
+                echo "$prog: --countdown needs a whole number of seconds" >&2
+                exit 2
+            }
+            # why normalize + bound: strip leading zeros so we can convert
+            # explicitly as base 10 (08 would be invalid octal in arithmetic),
+            # and reject oversized values before they can overflow.
+            zeros=${raw%%[!0]*}
+            normalized=${raw#"$zeros"}
+            normalized=${normalized:-0}
+            if (( ${#normalized} > 5 )); then
+                echo "$prog: --countdown must be between 0 and ${max_countdown} seconds" >&2
+                exit 2
+            fi
+            countdown=$((10#$normalized))
+            if (( countdown > max_countdown )); then
+                echo "$prog: --countdown must be between 0 and ${max_countdown} seconds" >&2
+                exit 2
+            fi
             shift
             ;;
         -h|--help) usage; exit 0 ;;
@@ -82,8 +101,8 @@ mkdir -p "$state_dir"
 log="$state_dir/update-$(date +%Y%m%d-%H%M%S).log"
 
 # why askpass: same mechanism as the shell's update() function. The password
-# stays out of argv and out of /proc/<pid>/environ, and yay's internal sudo
-# calls (--sudoflags '-A') can answer themselves without a prompt.
+# stays out of argv and out of /proc/<pid>/environ, and when active it lets
+# yay's internal sudo calls answer themselves (--sudoflags '-A').
 if [[ -z "${SUDO_ASKPASS:-}" ]]; then
     for f in "$HOME/.local/bin/sudo-askpass.sh" "$HOME/bin/sudo-askpass.sh"; do
         if [[ -x $f ]]; then
@@ -93,13 +112,37 @@ if [[ -z "${SUDO_ASKPASS:-}" ]]; then
     done
 fi
 sudo_cmd=(sudo)
-[[ -n "${SUDO_ASKPASS:-}" ]] && sudo_cmd=(sudo -A)
+yay_sudo=()
+if [[ -n "${SUDO_ASKPASS:-}" ]]; then
+    sudo_cmd=(sudo -A)
+    yay_sudo=(--sudoflags '-A')
+fi
 
 say() {
     # why tee here too: the header/tail of the log matters for reading the run
     # later, not just the package manager's own output.
     printf '%s\n' "$*" | tee -a "$log"
 }
+
+# why: hold the window open when it was spawned by us and we are not powering
+# off, otherwise it closes before the user can read the result.
+hold() {
+    if ((spawned)) && [[ -t 0 ]]; then
+        echo
+        read -r -p "Press Enter to close..." _ || true
+    fi
+}
+
+cancel_stay() {
+    echo
+    echo "Shutdown cancelled — staying on."
+    hold
+    exit 130
+}
+
+# why early: Ctrl+C during authentication or the update itself must leave a
+# visible result and keep the machine on instead of closing the window silently.
+trap cancel_stay INT
 
 say "===== shutdown-update: $(date '+%Y-%m-%d %H:%M:%S') ====="
 say "log: $log"
@@ -121,7 +164,9 @@ if ((dry_run == 0)); then
     elif ( sudo -v ) >>"$log" 2>&1; then
         # askpass was missing or had no usable password in ~/.config/pass; the
         # terminal prompt is the fallback (it has a pty when spawned by mate-terminal).
+        # yay must follow the same choice: only pass -A when askpass is active.
         sudo_cmd=(sudo)
+        yay_sudo=()
     else
         say "!! sudo authentication failed — not updating."
         rc=1
@@ -136,9 +181,10 @@ if ((dry_run == 0)) && [[ -z $fail_note ]]; then
     # do not let `set -e` kill the script — poweroff must still happen even if
     # the update fails, otherwise the machine silently stays on.
     if command -v yay >/dev/null 2>&1; then
-        # why yay as user + --sudoflags '-A': running yay itself under sudo makes
-        # makepkg refuse to build as root. Only its install step needs root.
-        yay --sudoflags '-A' --noconfirm --overwrite '*' -Syyu 2>&1 \
+        # why yay as user: running yay itself under sudo makes makepkg refuse
+        # to build as root. Only its install step needs root. The -A flag is
+        # only supplied while askpass is the selected authentication mode.
+        yay "${yay_sudo[@]}" --noconfirm --overwrite '*' -Syyu 2>&1 \
             | tee -a "$log" || rc=$?
     elif command -v pacman >/dev/null 2>&1; then
         "${sudo_cmd[@]}" pacman --noconfirm --overwrite '*' -Syyu 2>&1 \
@@ -165,7 +211,11 @@ if ((dry_run == 0)) && [[ -z $fail_note ]]; then
     fi
 elif ((dry_run == 1)); then
     if command -v yay >/dev/null 2>&1; then
-        say "[dry-run] yay --sudoflags '-A' --noconfirm --overwrite '*' -Syyu"
+        if ((${#yay_sudo[@]})); then
+            say "[dry-run] yay --sudoflags '-A' --noconfirm --overwrite '*' -Syyu"
+        else
+            say "[dry-run] yay --noconfirm --overwrite '*' -Syyu"
+        fi
     elif command -v pacman >/dev/null 2>&1; then
         say "[dry-run] ${sudo_cmd[*]} pacman --noconfirm --overwrite '*' -Syyu"
     else
@@ -192,15 +242,6 @@ else
 fi
 say "log saved at: $log"
 
-# why: hold the window open when it was spawned by us and we are not powering
-# off, otherwise it closes before the user can read the result.
-hold() {
-    if ((spawned)) && [[ -t 0 ]]; then
-        echo
-        read -r -p "Press Enter to close..." _ || true
-    fi
-}
-
 if ((do_shutdown == 0)); then
     say "not powering off (--no-shutdown / --dry-run)."
     hold
@@ -211,7 +252,6 @@ echo
 echo "Powering off in ${countdown}s — press Ctrl+C to cancel."
 # why 1s steps: `sleep "$countdown"` gives no feedback and Ctrl+C feels dead.
 # The trap turns the interrupt into a clear cancel rather than a stack trace.
-trap 'echo; echo "Shutdown cancelled — staying on."; hold; exit 130' INT
 for ((i = countdown; i > 0; i--)); do
     printf '\r  powering off in %2ds ' "$i"
     sleep 1

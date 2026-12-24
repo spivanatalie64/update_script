@@ -17,7 +17,7 @@ Updates the system in a `mate-terminal` window, then powers off.
 
 ```sh
 ./install.sh              # ~/.local/bin + ~/.local/share/applications
-PREFIX=/usr/local ./install.sh   # system-wide
+sudo env PREFIX=/usr/local ./install.sh   # system-wide (needs root)
 ```
 
 This also installs an "Update & Shutdown" menu entry.
