@@ -1,0 +1,11 @@
+# why: core.autocrlf=true is set globally, so a checkout on another machine (or
+# any Windows tool) would hand back CRLF. A CRLF bash script dies with
+# `line 1: #!/usr/bin/env bash^M: bad interpreter` and a CRLF .desktop entry
+# fails to parse. Pin this repo to LF regardless of the local git config.
+* text=auto eol=lf
+
+# things the shell, installer, or desktop loader executes/parses
+shutdown-update text eol=lf
+*.sh text eol=lf
+*.desktop text eol=lf
+*.md text eol=lf

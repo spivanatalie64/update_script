@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Update & Shutdown
+Comment=Update the system in a mate-terminal window, then power off
+# why Terminal=false: shutdown-update launches its own mate-terminal so the
+# update window has a title and stays visible through the countdown.
+Exec=shutdown-update
+Icon=system-software-update
+Terminal=false
+Categories=System;
+Keywords=update;upgrade;shutdown;poweroff;pacman;yay;
